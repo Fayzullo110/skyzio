@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { LanguageSwitcher } from './components/LanguageSwitcher'
+import { CurrencySwitcher } from './components/CurrencySwitcher'
 import { 
   Plane, 
   Search, 
@@ -45,6 +46,9 @@ function App() {
   const [user, setUser] = useState<any>(null)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [preferredCurrency, setPreferredCurrency] = useState(() => 
+    localStorage.getItem('preferredCurrency') || 'USD'
+  )
   const apiBase = useMemo(() => import.meta.env.VITE_API_URL ?? '', [])
 
   const knownAirlines = [
@@ -59,6 +63,48 @@ function App() {
     try { return JSON.parse(localStorage.getItem('excludedAirlines') || '[]') } catch { return [] }
   })
 
+  // Listen for currency changes
+  useMemo(() => {
+    const handleCurrencyChange = (event: CustomEvent) => {
+      setPreferredCurrency(event.detail)
+    }
+    
+    window.addEventListener('currencyChanged', handleCurrencyChange as EventListener)
+    return () => {
+      window.removeEventListener('currencyChanged', handleCurrencyChange as EventListener)
+    }
+  }, [])
+
+  // Simple currency conversion (in real app, use real exchange rates)
+  const convertCurrency = (amount: number, fromCurrency: string, toCurrency: string) => {
+    if (fromCurrency === toCurrency) return amount
+    
+    // Mock exchange rates (in real app, fetch from API)
+    const rates: Record<string, number> = {
+      USD: 1,
+      EUR: 0.85,
+      UZS: 12500,
+      RUB: 95,
+      KZT: 450,
+      UAH: 37
+    }
+    
+    const usdAmount = amount / (rates[fromCurrency] || 1)
+    return Math.round(usdAmount * (rates[toCurrency] || 1))
+  }
+
+  const getCurrencySymbol = (currencyCode: string) => {
+    const symbols: Record<string, string> = {
+      USD: '$',
+      EUR: '€',
+      UZS: 'so\'m',
+      RUB: '₽',
+      KZT: '₸',
+      UAH: '₴'
+    }
+    return symbols[currencyCode] || currencyCode
+  }
+
   function toggleAirline(code: string) {
     setExcludedAirlines(prev => {
       const set = new Set(prev)
@@ -70,7 +116,7 @@ function App() {
   }
 
   async function cancelBooking(bookingId: string) {
-    if (!confirm('Are you sure you want to cancel this booking? Cancellation fees may apply.')) return;
+    if (!confirm(t('confirmCancellation'))) return;
     
     try {
       const res = await fetch((apiBase ? apiBase : '') + '/api/bookings/' + bookingId + '/cancel', {
@@ -80,12 +126,12 @@ function App() {
       
       if (res.ok) {
         const data = await res.json();
-        alert(`Booking cancelled! Refund: ${data.refund ? 'Processed' : 'N/A'}, Fee: ${data.cancellationFee * 100}%`);
+        alert(`${t('bookingCancelled')} ${t('refundProcessed')}, ${t('cancellationFee')}: ${data.cancellationFee * 100}%`);
       } else {
-        alert('Failed to cancel booking');
+        alert(t('failedToCancelBooking'));
       }
     } catch (error) {
-      alert('Error cancelling booking');
+      alert(t('errorCancellingBooking'));
     }
   }
 
@@ -109,7 +155,7 @@ function App() {
       setAppliedExcluded(data.excludedAirlines ?? [])
     } catch (error) {
       console.error('Search failed:', error)
-      alert('Search failed: ' + error)
+      alert(t('searchFailed') + ': ' + error)
     } finally {
       setIsSearching(false)
     }
@@ -120,9 +166,9 @@ function App() {
     try {
       const res = await fetch((apiBase ? apiBase : '') + '/health')
       const data = await res.json()
-      alert(`Backend: ${apiBase || 'proxy'}\nStatus: ${data.status === 'ok' ? 'OK' : 'DOWN'}`)
+      alert(`${t('backendStatus')}: ${apiBase || 'proxy'}\n${t('status')}: ${data.status === 'ok' ? t('statusOK') : t('statusDOWN')}`)
     } catch (error) {
-      alert('Backend connection failed: ' + error)
+      alert(t('backendConnectionFailed') + ': ' + error)
     } finally {
       setIsLoading(false)
     }
@@ -132,24 +178,24 @@ function App() {
   function handleLogin() {
     if (email && password) {
       setUser({ email })
-      alert('Login successful! (Demo mode)')
+      alert(t('loginSuccessful'))
     } else {
-      alert('Please enter email and password')
+      alert(t('pleaseEnterCredentials'))
     }
   }
 
   function handleRegister() {
     if (email && password) {
       setUser({ email })
-      alert('Registration successful! (Demo mode)')
+      alert(t('registrationSuccessful'))
     } else {
-      alert('Please enter email and password')
+      alert(t('pleaseEnterCredentials'))
     }
   }
 
   function handleGoogle() {
     setUser({ email: 'demo@google.com' })
-    alert('Google login successful! (Demo mode)')
+    alert(t('googleLoginSuccessful'))
   }
 
   function handleLogout() {
@@ -168,19 +214,20 @@ function App() {
               <div className="flex items-center space-x-2">
                 <Plane className="h-8 w-8 text-blue-600" />
                 <h1 className="text-2xl font-bold bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
-                  SkyZio
+                  {t('appName')}
                 </h1>
               </div>
             </div>
             
             <div className="flex items-center space-x-4">
               <LanguageSwitcher />
+              <CurrencySwitcher />
               <button 
                 onClick={() => setExcludedAirlines(['PC','FR','W6','U2','DP'])}
                 className="flex items-center space-x-2 px-4 py-2 bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200 transition-colors"
               >
                 <AlertCircle className="h-4 w-4" />
-                <span>Exclude Low-Cost</span>
+                <span>{t('excludeLowCost')}</span>
               </button>
               
               {/* Auth Section */}
@@ -196,19 +243,19 @@ function App() {
                       className="flex items-center space-x-1 px-3 py-1 bg-gray-100 text-gray-700 rounded hover:bg-gray-200 transition-colors"
                     >
                       <LogOut className="h-3 w-3" />
-                      <span>Logout</span>
+                      <span>{t('logout')}</span>
                     </button>
                   </>
                 ) : (
                   <>
                     <input 
-                      placeholder="email" 
+                      placeholder={t('email')} 
                       value={email} 
                       onChange={(e) => setEmail(e.target.value)}
                       className="px-3 py-1 border border-gray-300 rounded text-sm"
                     />
                     <input 
-                      placeholder="password" 
+                      placeholder={t('password')} 
                       type="password" 
                       value={password} 
                       onChange={(e) => setPassword(e.target.value)}
@@ -218,19 +265,19 @@ function App() {
                       onClick={handleLogin}
                       className="px-3 py-1 bg-blue-600 text-white rounded hover:bg-blue-700 transition-colors text-sm"
                     >
-                      Login
+                      {t('login')}
                     </button>
                     <button 
                       onClick={handleRegister}
                       className="px-3 py-1 bg-green-600 text-white rounded hover:bg-green-700 transition-colors text-sm"
                     >
-                      Register
+                      {t('register')}
                     </button>
                     <button 
                       onClick={handleGoogle}
                       className="px-3 py-1 bg-red-600 text-white rounded hover:bg-red-700 transition-colors text-sm"
                     >
-                      Google
+                      {t('google')}
                     </button>
                   </>
                 )}
@@ -249,10 +296,10 @@ function App() {
           className="text-center mb-12"
         >
           <h2 className="text-4xl font-bold text-gray-900 mb-4">
-            Find Your Perfect Flight
+            {t('heroTitle')}
           </h2>
           <p className="text-xl text-gray-600 max-w-2xl mx-auto">
-            Discover amazing deals and book your next adventure with SkyZio
+            {t('heroSubtitle')}
           </p>
         </motion.div>
 
@@ -268,7 +315,7 @@ function App() {
             <div className="relative">
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 <MapPin className="h-4 w-4 inline mr-1" />
-                From
+                {t('from')}
               </label>
               <input 
                 placeholder="TAS" 
@@ -282,7 +329,7 @@ function App() {
             <div className="relative">
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 <MapPin className="h-4 w-4 inline mr-1" />
-                To
+                {t('to')}
               </label>
               <input 
                 placeholder="DXB" 
@@ -296,7 +343,7 @@ function App() {
             <div className="relative">
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 <Calendar className="h-4 w-4 inline mr-1" />
-                Date
+                {t('date')}
               </label>
               <input 
                 type="date" 
@@ -310,7 +357,7 @@ function App() {
             <div className="relative">
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 <Users className="h-4 w-4 inline mr-1" />
-                Passengers
+                {t('passengers')}
               </label>
               <input 
                 type="number" 
@@ -332,12 +379,12 @@ function App() {
                 {isSearching ? (
                   <>
                     <Loader2 className="h-5 w-5 animate-spin" />
-                    <span>Searching...</span>
+                    <span>{t('searching')}</span>
                   </>
                 ) : (
                   <>
                     <Search className="h-5 w-5" />
-                    <span>Search Flights</span>
+                    <span>{t('searchFlights')}</span>
                   </>
                 )}
               </button>
@@ -348,7 +395,7 @@ function App() {
           <div className="mt-8 pt-8 border-t border-gray-200">
             <h3 className="text-lg font-semibold text-gray-900 mb-4 flex items-center">
               <Settings className="h-5 w-5 mr-2" />
-              Exclude Airlines
+              {t('excludeAirlines')}
             </h3>
             <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
               {knownAirlines.map(a => (
@@ -367,10 +414,10 @@ function App() {
             
             <div className="mt-4">
               <div className="text-sm text-gray-600 mb-2">
-                <strong>Applied exclusions:</strong> {appliedExcluded.join(", ") || "(none)"}
+                <strong>{t('appliedExclusions')}:</strong> {appliedExcluded.join(", ") || t('none')}
               </div>
               <input 
-                placeholder="Add custom codes (e.g., PC,FR)" 
+                placeholder={t('addCustomCodes')} 
                 onKeyDown={(e) => { 
                   if (e.key === "Enter") { 
                     const v = (e.target as HTMLInputElement).value; 
@@ -388,6 +435,7 @@ function App() {
                 }}
                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
               />
+              <small className="text-gray-500 mt-1 block">{t('codesSavedLocally')}</small>
             </div>
           </div>
         </motion.div>
@@ -404,7 +452,7 @@ function App() {
               <div className="flex items-center justify-between mb-6">
                 <h3 className="text-2xl font-bold text-gray-900 flex items-center">
                   <Plane className="h-6 w-6 mr-2 text-blue-600" />
-                  Flight Results ({results.length})
+                  {t('results')} ({results.length})
                 </h3>
                 <button 
                   onClick={pingHealth}
@@ -416,7 +464,7 @@ function App() {
                   ) : (
                     <Globe className="h-4 w-4" />
                   )}
-                  <span>Check Backend</span>
+                  <span>{t('pingBackend')}</span>
                 </button>
               </div>
 
@@ -450,8 +498,10 @@ function App() {
                         <div className="text-right">
                           <div className="flex items-center space-x-1">
                             <DollarSign className="h-4 w-4 text-green-600" />
-                            <span className="text-2xl font-bold text-green-600">{r.price}</span>
-                            <span className="text-gray-500">{r.currency}</span>
+                            <span className="text-2xl font-bold text-green-600">
+                              {convertCurrency(r.price, r.currency, preferredCurrency)}
+                            </span>
+                            <span className="text-gray-500">{getCurrencySymbol(preferredCurrency)}</span>
                           </div>
                           <div className="flex items-center space-x-1 text-sm text-gray-500">
                             <Clock className="h-3 w-3" />
@@ -468,7 +518,7 @@ function App() {
                             className="px-4 py-2 bg-red-100 text-red-700 rounded-lg hover:bg-red-200 transition-colors flex items-center space-x-1"
                           >
                             <X className="h-4 w-4" />
-                            <span>Cancel</span>
+                            <span>{t('cancel')}</span>
                           </button>
                         </div>
                       </div>
@@ -498,10 +548,10 @@ function App() {
                   <Plane className="h-16 w-16 text-blue-600" />
                 </motion.div>
                 <h3 className="text-xl font-semibold text-gray-900 mb-2">
-                  Searching for Flights
+                  {t('searchingForFlights')}
                 </h3>
                 <p className="text-gray-600">
-                  We're finding the best deals for you...
+                  {t('findingDeals')}
                 </p>
               </div>
             </motion.div>
