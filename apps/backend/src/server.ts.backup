@@ -1,0 +1,332 @@
+import express from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import { z } from 'zod';
+import { nanoid } from 'nanoid';
+import { getSupabase } from './db/supabase.js';
+import { applyBaseMiddleware } from './middleware/base.js';
+import { getEnv } from './config/env.js';
+import { requireAuth } from './middleware/auth.js';
+import { searchWithTequila } from './services/tequila.js';
+import { searchWithAmadeus } from './services/amadeus.js';
+
+dotenv.config();
+
+const app = express();
+const env = getEnv();
+
+const allowedOrigins = (env.CORS_ORIGIN ?? '').split(',').map(o => o.trim()).filter(Boolean);
+const corsOptions: import('cors').CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    if (allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error('Not allowed by CORS'));
+  },
+  credentials: true
+};
+
+app.use(cors(corsOptions));
+applyBaseMiddleware(app);
+    
+app.use(express.json());
+
+const PORT = env.PORT ? Number(env.PORT) : 8080;
+
+// Health
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, service: 'skyzio-backend', timestamp: new Date().toISOString() });
+});
+
+// Mock flight search
+const SearchSchema = z.object({
+  from: z.string().min(3),
+  to: z.string().min(3),
+  date: z.string(),
+  passengers: z.number().int().min(1).max(9),
+  excludeAirlines: z.array(z.string()).optional()
+});
+
+app.post('/api/search/flights', async (req, res) => {
+  const parse = SearchSchema.safeParse(req.body);
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Invalid search payload', details: parse.error.flatten() });
+  }
+  const { from, to, date, passengers, excludeAirlines } = parse.data;
+  const defaultExcluded = (env.DEFAULT_EXCLUDED_AIRLINES ?? '').split(',').map(s=>s.trim()).filter(Boolean);
+  const mergedExcluded = Array.from(new Set([...(excludeAirlines ?? []), ...defaultExcluded])).map(a => a.toUpperCase());
+  try {
+    let results;
+    if (env.TEQUILA_API_KEY) {
+      results = await searchWithTequila(env.TEQUILA_API_KEY, { from, to, date, passengers, excludeAirlines: mergedExcluded });
+    } else if (env.AMADEUS_API_KEY && env.AMADEUS_API_SECRET) {
+      results = await searchWithAmadeus(env.AMADEUS_API_KEY, env.AMADEUS_API_SECRET, { from, to, date, passengers, excludeAirlines: mergedExcluded });
+    } else {
+      results = [
+        { id: 'FZ100', carrier: 'Demo Air', price: 120, currency: 'USD', from, to, date, durationMinutes: 95 },
+        { id: 'FZ200', carrier: 'Sample Jet', price: 135, currency: 'USD', from, to, date, durationMinutes: 110 }
+      ];
+    }
+
+    // Final server-side filter safety net
+    results = results.filter(r => !mergedExcluded.includes((r.carrier || '').toUpperCase()))
+
+    res.json({ results, passengers, excludedAirlines: mergedExcluded });
+  } catch (err) {
+    console.error(err);
+    res.status(502).json({ error: 'Upstream search failed' });
+  }
+});
+
+// Mock booking
+
+
+// Payments: create payment intent
+const PaymentIntentSchema = z.object({ amount: z.number().int().min(1), currency: z.string().min(3).max(3) })
+app.post('/api/payments/intent', async (req, res) => {
+  if (!env.STRIPE_SECRET_KEY) return res.status(501).json({ error: 'Payments not configured' })
+  const parse = PaymentIntentSchema.safeParse(req.body)
+  if (!parse.success) return res.status(400).json({ error: 'Invalid payload', details: parse.error.flatten() })
+  const stripe = new (await import('stripe')).default(env.STRIPE_SECRET_KEY)
+  try {
+    const intent = await stripe.paymentIntents.create({ amount: parse.data.amount, currency: parse.data.currency, automatic_payment_methods: { enabled: true } })
+    res.status(201).json({ clientSecret: intent.client_secret })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to create payment intent' })
+  }
+})
+
+
+// Account deletion (authenticated)
+app.delete('/api/account', requireAuth as any, async (req: any, res) => {
+  if (!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY)) return res.status(501).json({ error: 'DB not configured' })
+  const userId = req.user?.id
+  if (!userId) return res.status(401).json({ error: 'Unauthorized' })
+  try {
+    const { getSupabase } = await import('./db/supabase.js')
+    const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+    // Delete user data: preferences and bookings
+    await supabase.from('user_preferences').delete().eq('userId', userId)
+    await supabase.from('bookings').delete().contains('payload', { userId })
+    // Delete user via Admin API (service role)
+    const { data: admin, error: adminErr } = await supabase.auth.admin.deleteUser(userId)
+    if (adminErr) throw adminErr
+    res.json({ ok: true })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to delete account' })
+  }
+})
+
+// Payments: refund by payment intent or charge id
+const RefundSchema = z.object({ paymentIntentId: z.string().optional(), chargeId: z.string().optional(), amount: z.number().int().optional() })
+
+  if (!env.STRIPE_SECRET_KEY) return res.status(501).json({ error: 'Payments not configured' })
+  const parse = RefundSchema.safeParse(req.body)
+  if (!parse.success) return res.status(400).json({ error: 'Invalid payload', details: parse.error.flatten() })
+  const stripe = new (await import('stripe')).default(env.STRIPE_SECRET_KEY)
+  try {
+    const refund = await stripe.refunds.create({
+      payment_intent: parse.data.paymentIntentId,
+      charge: parse.data.chargeId,
+      amount: parse.data.amount,
+    })
+    res.status(201).json({ refundId: refund.id, status: refund.status })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to create refund' })
+})
+
+// Cancellation: cancel booking and process refund
+app.post('/api/bookings/:id/cancel', requireAuth as any, async (req: any, res) => {
+  try {
+    const env = getEnv();
+    if (!env.STRIPE_SECRET_KEY) {
+      return res.status(501).json({ error: 'Stripe not configured' });
+    }
+    
+    const { id } = req.params;
+    if (!req.user?.id) return res.status(401).json({ error: 'User not authenticated' });
+    
+    // Get booking details
+    const { data: booking, error: fetchError } = await supabase
+      .from('bookings')
+      .select('*')
+      .eq('bookingId', id)
+      .eq('userId', req.user.id)
+      .single();
+    
+    if (fetchError || !booking) {
+      return res.status(404).json({ error: 'Booking not found' });
+    }
+    
+    // Check if already cancelled
+    if (booking.status === 'cancelled') {
+      return res.status(400).json({ error: 'Booking already cancelled' });
+    }
+    
+    // Process refund if payment exists
+    let refundResult = null;
+    if (booking.stripePaymentIntentId) {
+      try {
+        const stripe = new Stripe(env.STRIPE_SECRET_KEY);
+        const refund = await stripe.refunds.create({
+          payment_intent: booking.stripePaymentIntentId,
+          reason: 'requested_by_customer'
+        });
+        refundResult = { refundId: refund.id, status: refund.status };
+      } catch (refundError) {
+        console.error('Refund failed:', refundError);
+        // Continue with cancellation even if refund fails
+      }
+    }
+    
+    // Update booking status
+    const { error: updateError } = await supabase
+      .from('bookings')
+      .update({ 
+        status: 'cancelled',
+        cancelledAt: new Date().toISOString(),
+        refundInfo: refundResult
+      })
+      .eq('bookingId', id)
+      .eq('userId', req.user.id);
+    
+    if (updateError) {
+      return res.status(500).json({ error: 'Failed to cancel booking' });
+    }
+    
+    res.json({ 
+      message: 'Booking cancelled successfully',
+      refund: refundResult,
+      cancellationFee: calculateCancellationFee(booking.createdAt)
+    });
+    
+  } catch (error) {
+    console.error('Cancellation error:', error);
+    res.status(500).json({ error: 'Failed to cancel booking' });
+  }
+});
+  }
+})
+
+// Mock booking
+const BookingSchema = z.object({
+  status: z.enum(['confirmed', 'cancelled', 'refunded']).default('confirmed'),
+  stripePaymentIntentId: z.string().optional(),
+  cancelledAt: z.string().optional(),
+  refundInfo: z.any().optional(),
+  offerId: z.string(),
+  userId: z.string().uuid().optional(),
+  contact: z.object({
+    fullName: z.string(),
+    email: z.string().email()
+  })
+});
+
+
+
+// Preferences: user-specific excluded airlines
+const PrefsSchema = z.object({ excludedAirlines: z.array(z.string()).default([]) })
+
+app.get('/api/preferences/:userId', requireAuth as any, async (req: any, res) => {
+  if (!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY)) return res.status(501).json({ error: 'DB not configured' })
+  const userId = req.params.userId
+  if (!req.user || req.user.id !== userId) return res.status(403).json({ error: 'Forbidden' })
+  try {
+    const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+    const { data, error } = await supabase.from('user_preferences').select('*').eq('userId', userId).maybeSingle()
+    if (error && error.code !== 'PGRST116') throw error
+    res.json({ userId, excludedAirlines: (data?.excludedAirlines ?? []) })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to fetch preferences' })
+  }
+})
+
+app.put('/api/preferences/:userId', requireAuth as any, async (req: any, res) => {
+  if (!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY)) return res.status(501).json({ error: 'DB not configured' })
+  const userId = req.params.userId
+  if (!req.user || req.user.id !== userId) return res.status(403).json({ error: 'Forbidden' })
+  const parse = PrefsSchema.safeParse(req.body)
+  if (!parse.success) return res.status(400).json({ error: 'Invalid payload', details: parse.error.flatten() })
+  const excludedAirlines = Array.from(new Set(parse.data.excludedAirlines.map(s => s.toUpperCase())))
+  try {
+    const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+    const { error } = await supabase.from('user_preferences').upsert({ userId, excludedAirlines }, { onConflict: 'userId' })
+    if (error) throw error
+    res.status(200).json({ userId, excludedAirlines })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to save preferences' })
+  }
+})
+
+// Read bookings
+app.get('/api/bookings/:id', requireAuth as any, async (req: any, res) => {
+  if (!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY)) return res.status(501).json({ error: 'DB not configured' })
+  try {
+    const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+    const { data, error } = await supabase.from('bookings').select('*').eq('userId', req.user.id).eq('bookingId', req.params.id).maybeSingle()
+    if (error) throw error
+    if (!data) return res.status(404).json({ error: 'Not found' })
+    res.json(data)
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to fetch booking' })
+  }
+})
+
+app.get('/api/bookings', requireAuth as any, async (req: any, res) => {
+  if (!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY)) return res.status(501).json({ error: 'DB not configured' })
+  const userId = req.query.userId as string | undefined
+  try {
+    const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY)
+    let query = supabase.from('bookings').select('*').eq('userId', req.user.id).order('created_at', { ascending: false }).limit(50)
+    if (userId) {
+      query = query.contains('payload', { userId })
+    }
+    const { data, error } = await query
+    if (error) throw error
+    res.json({ items: data })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'Failed to list bookings' })
+  }
+})
+
+app.post('/api/bookings', requireAuth as any, async (req: any, res) => {
+  const parse = BookingSchema.safeParse(req.body)
+  if (!req.user?.id) return res.status(401).json({ error: 'User not authenticated' });
+  if (!parse.success) {
+    return res.status(400).json({ error: 'Invalid booking payload', details: parse.error.flatten() });
+  }
+  const bookingId = `bk_${nanoid(10)}`;
+  const confirmation = {
+    bookingId,
+    status: 'CONFIRMED',
+    createdAt: new Date().toISOString()
+  };
+  try {
+    if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
+      const supabase = getSupabase(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+      const { error } = await supabase.from('bookings').insert({ bookingId, payload: parse.data, confirmation });
+      if (error) throw error;
+    }
+  } catch (e) {
+    console.error('Failed to persist booking', e);
+  }
+  res.status(201).json(confirmation);
+});
+
+import { notFound, errorHandler } from './middleware/errors.js'
+
+app.use(notFound)
+app.use(errorHandler)
+
+app.listen(PORT, () => {
+  // eslint-disable-next-line no-console
+  console.log(`API listening on http://localhost:${PORT}`);
+});
